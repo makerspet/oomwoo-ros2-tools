@@ -865,11 +865,13 @@ class CoveragePlanner(Node):
             self.consecutive_skips = 0
             target = self.cached_poses[self.wp_index] \
                 if self.wp_index < len(self.cached_poses) else None
-            if target is not None:
-                tx = target.pose.position.x
-                ty = target.pose.position.y
-                if not _pt_in_zones(tx, ty, self.wedge_zones):
-                    self.wedge_zones.append((tx, ty, self.wedge_avoid_radius))
+            pose = self._robot_pose()
+            zone = _peel_off_zone(
+                pose[:2] if pose is not None else None,
+                (target.pose.position.x, target.pose.position.y)
+                if target is not None else None)
+            if zone is not None and not _pt_in_zones(*zone, self.wedge_zones):
+                self.wedge_zones.append((*zone, self.wedge_avoid_radius))
             self.escapes_done += 1
             self._escape_az = self._escape_angular()
             self._bump_left_held_since = None
@@ -1064,6 +1066,22 @@ def _dilate(mask: np.ndarray, radius: int) -> np.ndarray:
         shifted[:, :-1] |= out[:, 1:]
         out = shifted
     return out
+
+
+def _peel_off_zone(robot_xy, target_xy):
+    """
+    Return the centre of the no-go pocket for a held-bumper peel-off.
+
+    The pocket goes where the robot is pressed, not around the waypoint it was
+    driving to: during a Nav2 transit or a long pass that waypoint can be
+    metres past the contact, and a disk around it would prune floor the robot
+    never reached. The target is only the fallback when there is no pose.
+    """
+    if robot_xy is not None:
+        return (float(robot_xy[0]), float(robot_xy[1]))
+    if target_xy is not None:
+        return (float(target_xy[0]), float(target_xy[1]))
+    return None
 
 
 def _pt_in_zones(x: float, y: float, zones) -> bool:
