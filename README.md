@@ -209,7 +209,8 @@ RUNS=3 bash /ros_ws/src/oomwoo-ros2-tools/deploy/run_coverage_regression.sh
 
 Runs the suite 3× and prints min/max/mean/stdev for each metric. Exit codes:
 `0` all pass, `1` a run missed its targets, `2` measurement invalid (the meter
-detected ground-truth pose teleports — the sim is unstable on that host).
+detected ground-truth pose teleports — the sim is unstable on that host; or the
+cleaning job never started, e.g. Nav2 did not come up).
 
 ### Notes
 
