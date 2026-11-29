@@ -31,8 +31,12 @@ WORST=0
 
 for i in $(seq 1 "$RUNS"); do
   echo "[run] ($i/$RUNS) launching headless coverage stack -> $LOG.$i"
+  # A job started with & in a non-interactive shell inherits SIGINT ignored, and
+  # ros2 launch only reacts to SIGINT when Python has a handler for it, so
+  # without env --default-signal=INT the kill -INT below is ignored.
   # shellcheck disable=SC2086
-  ros2 launch oomwoo_sim_support coverage_regression.launch.py $LAUNCH_ARGS \
+  env --default-signal=INT \
+    ros2 launch oomwoo_sim_support coverage_regression.launch.py $LAUNCH_ARGS \
     > "$LOG.$i" 2>&1 &
   LAUNCH_PID=$!
   trap 'kill -INT $LAUNCH_PID 2>/dev/null || true' EXIT
