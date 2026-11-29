@@ -40,6 +40,7 @@ planner under test consumes the same grid the grader scores with, so the
 sim pass certifies the sweep + the harness loop, not a standalone estimator.
 """
 
+import math
 from typing import List, Optional
 
 from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, Twist
@@ -306,23 +307,31 @@ class CoveragePlanner(Node):
         data = np.asarray(msg.data, dtype=np.int16).reshape(
             msg.info.height, msg.info.width)
         self.keepout = data >= OCC_THRESH
+        self.get_logger().info(
+            f'keepout mask: {int(self.keepout.sum())} no-go cells')
         if self.map_msg is not None:
             self._build_masks()
+            if self.plan_started:
+                self.get_logger().warn(
+                    'keepout mask arrived after the plan started; only gap-fill '
+                    'targets will respect it')
+            elif self.cached_poses is not None:
+                # built before the mask came: rebuild it on the next start attempt
+                self.cached_poses = None
 
     def _build_masks(self) -> None:
         info = self.map_msg.info
         h, w = info.height, info.width
         grid = np.asarray(self.map_msg.data, dtype=np.int16).reshape(h, w)
-
-        obstacle = grid >= OCC_THRESH
-        unknown = grid == UNKNOWN
-        # inflate obstacles + unknown by robot radius so the center path is safe
+        keepout = self.keepout
+        if keepout is not None and keepout.shape != grid.shape:
+            self.get_logger().warn(
+                f'keepout mask {keepout.shape[1]}x{keepout.shape[0]} does not '
+                f'match the map {w}x{h}; ignoring it')
+            keepout = None
         infl = max(1, int(round(self.robot_radius / info.resolution)))
-        blocked = _dilate(obstacle | unknown, infl)
-        free = (grid == FREE) & ~blocked
-
-        if self.keepout is not None and self.keepout.shape == free.shape:
-            free &= ~self.keepout
+        free = _free_mask(grid, infl, keepout,
+                          self.robot_radius / info.resolution)
 
         self.free_mask = free
         self.total_free_cells = int(free.sum())
@@ -1138,6 +1147,39 @@ def _peel_off_zone(robot_xy, target_xy):
     if target_xy is not None:
         return (float(target_xy[0]), float(target_xy[1]))
     return None
+
+
+def _free_mask(grid: np.ndarray, infl: int, keepout=None,
+               keepout_r: float = 0.0) -> np.ndarray:
+    """
+    Return the cells the robot centre may use.
+
+    Obstacles and unknown cells are grown by `infl` cells as before. Keepout
+    (no-go) cells are grown by a disk instead: every cell whose centre is
+    closer than `keepout_r` cells to a no-go cell's edge is blocked, so a
+    waypoint never puts a robot of that radius over the zone, including at
+    cells diagonal to a corner.
+    """
+    blocked = _dilate((grid >= OCC_THRESH) | (grid == UNKNOWN), infl)
+    if keepout is not None:
+        blocked = blocked | _dilate_disk(keepout, keepout_r)
+    return (grid == FREE) & ~blocked
+
+
+def _dilate_disk(mask: np.ndarray, r_cells: float) -> np.ndarray:
+    """Grow mask by every cell whose centre is within r_cells of a True cell's edge."""
+    out = mask.copy()
+    h, w = mask.shape
+    n = int(math.ceil(r_cells + 0.5))
+    for dy in range(-n, n + 1):
+        for dx in range(-n, n + 1):
+            if abs(dy) >= h or abs(dx) >= w:
+                continue
+            if math.hypot(max(abs(dx) - 0.5, 0.0), max(abs(dy) - 0.5, 0.0)) >= r_cells:
+                continue
+            out[max(dy, 0):h + min(dy, 0), max(dx, 0):w + min(dx, 0)] |= \
+                mask[max(-dy, 0):h + min(-dy, 0), max(-dx, 0):w + min(-dx, 0)]
+    return out
 
 
 def _pt_in_zones(x: float, y: float, zones) -> bool:

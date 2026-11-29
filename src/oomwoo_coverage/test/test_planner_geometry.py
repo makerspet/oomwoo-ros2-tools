@@ -22,6 +22,7 @@ from oomwoo_coverage.coverage_planner_node import (
     _decompose_cells,
     _dilate,
     _flood_fill,
+    _free_mask,
     _nearest_true,
     _peel_off_zone,
     _pt_in_zones,
@@ -38,6 +39,42 @@ def test_peel_off_zone_is_where_the_robot_is():
 def test_peel_off_zone_falls_back_to_the_target_without_a_pose():
     assert _peel_off_zone(None, (0.626, 1.769)) == (0.626, 1.769)
     assert _peel_off_zone(None, None) is None
+
+
+def test_free_mask_keeps_the_body_out_of_obstacles_and_keepout():
+    grid = np.zeros((20, 20), dtype=np.int16)          # all FREE
+    grid[0, :] = 100                                   # a wall along row 0
+    keepout = np.zeros((20, 20), dtype=bool)
+    keepout[10, 10] = True                             # one no-go cell
+    free = _free_mask(grid, 3, keepout, 3.6)           # r 0.18 m at 0.05 m
+    assert not free[3, 5] and free[4, 5]               # 3 cells off the wall
+    assert not free[10, 10] and not free[10, 14] and not free[6, 10]
+    assert free[10, 15] and free[5, 10]                # just past the radius
+    assert _free_mask(grid, 3)[10, 10]                 # no mask, no no-go
+
+
+def test_keepout_disk_covers_the_diagonal():
+    # a 4-neighbour (diamond) growth would leave (12, 13) free; its centre is
+    # 0.125 x 0.075 m from the no-go cell's edge, 0.146 m < r 0.18 m
+    keepout = np.zeros((20, 20), dtype=bool)
+    keepout[10, 10] = True
+    free = _free_mask(np.zeros((20, 20), dtype=np.int16), 1, keepout, 3.6)
+    assert not free[12, 13] and not free[13, 12]
+    assert free[13, 14]                                # 0.175 x 0.125 m: clear
+
+
+def test_keepout_disk_on_a_grid_smaller_than_the_disk():
+    keepout = np.zeros((3, 4), dtype=bool)
+    keepout[1, 1] = True
+    free = _free_mask(np.zeros((3, 4), dtype=np.int16), 0, keepout, 3.6)
+    assert not free.any()
+
+
+def test_free_mask_without_keepout_is_unchanged():
+    grid = np.zeros((10, 10), dtype=np.int16)
+    grid[5, 5] = -1                                    # unknown counts as blocked
+    free = _free_mask(grid, 2)
+    assert not free[5, 5] and not free[5, 7] and free[5, 8]
 
 
 def test_pt_in_zones_inside_and_outside():
