@@ -137,6 +137,9 @@ class CoveragePlanner(Node):
         self.robot_xy = None            # latest robot pose (map frame), for seeding
         self.ext_ratio = 0.0            # coverage %, from the coverage_meter
         self.plan_started = False       # a goal is in flight or accepted
+        self.goals_rejected = 0         # navigate_to_pose rejections in a row
+        self.rejected_since = None      # first rejection of the current streak
+        self.rejected_warned = None     # last warning about the streak
         self.finished = False
         self.cached_poses = None        # boustrophedon plan, computed once
         self.last_attempt = None        # time of last goal send (for retry)
@@ -734,8 +737,23 @@ class CoveragePlanner(Node):
         handle = fut.result()
         if not handle.accepted:
             self.awaiting = False       # Nav2 busy/not-ready -> retry same wp
-            self.next_send = self.get_clock().now()
+            now = self.get_clock().now()
+            self.next_send = now
+            if self.rejected_since is None:
+                self.rejected_since = now
+            self.goals_rejected += 1
+            streak = self._elapsed(self.rejected_since)
+            since_warn = (None if self.rejected_warned is None
+                          else self._elapsed(self.rejected_warned))
+            if _rejection_warning_due(streak, since_warn):
+                self.rejected_warned = now
+                self.get_logger().warn(
+                    f'navigate_to_pose has rejected every goal for {streak:.0f} s '
+                    f'({self.goals_rejected} goals); is bt_navigator active?')
             return
+        self.goals_rejected = 0
+        self.rejected_since = None
+        self.rejected_warned = None
         if getattr(self, 'cancel_on_accept', False):
             # stop_at_target fired while this goal was in flight: kill it now
             self.cancel_on_accept = False
@@ -1098,6 +1116,18 @@ def tick_rate_hz(hz) -> float:
 
 
 # ------------------------------------------------------------- numpy helpers
+def _rejection_warning_due(streak_s: float, since_warn_s) -> bool:
+    """
+    Return True when a streak of rejected goals is worth a warning.
+
+    A normal bring-up rejects goals for a few seconds while bt_navigator is
+    still inactive, so warn once the streak reaches 15 s, then every 60 s.
+    """
+    if since_warn_s is None:
+        return streak_s >= 15.0
+    return since_warn_s >= 60.0
+
+
 def _wrap(a: float) -> float:
     """Wrap an angle to [-pi, pi]."""
     return (a + np.pi) % (2 * np.pi) - np.pi
