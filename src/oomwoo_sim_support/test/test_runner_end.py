@@ -35,3 +35,17 @@ def test_instability_and_a_dead_clock_keep_their_reasons():
     assert classify_end('max_time', True, True, False) == ('sim_unstable', False)
     assert classify_end('max_time', False, True, False) == ('sim_unstable', False)
     assert classify_end('clock_dead', False, False, True) == ('clock_dead', False)
+
+
+def test_a_job_that_started_but_never_moved_is_not_a_coverage_result():
+    # bt_navigator configured but never activated: the planner started its
+    # plan, Nav2 rejected every goal, and the meter never counted 0.5 m of path
+    assert classify_end('plateau', True, False, False, moved=False) == (
+        'robot_never_moved', False)
+    assert classify_end('sweep_complete', True, False, False, moved=True) == (
+        'sweep_complete', True)
+    # the earlier reasons still win
+    assert classify_end('plateau', False, False, False, moved=False) == (
+        'job_never_started', False)
+    assert classify_end('max_time', True, True, False, moved=False) == (
+        'sim_unstable', False)
