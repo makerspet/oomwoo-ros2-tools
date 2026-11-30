@@ -25,6 +25,7 @@ Usage:  python3 tools/check_rosdeps.py [--distro jazzy] [src_dir]
 Needs network on first run (fetches the rosdep db + distro index to /tmp).
 """
 import argparse
+import ast
 import glob
 import os
 import re
@@ -45,6 +46,45 @@ IGNORE_IMPORTS = set(getattr(sys, 'stdlib_module_names', ())) | {
 IMPORT_TO_KEY = {'numpy': 'python3-numpy', 'yaml': 'python3-yaml',
                  'PIL': 'python3-pil', 'scipy': 'python3-scipy',
                  'pytest': 'python3-pytest'}
+
+
+def top_level_imports(path):
+    """
+    Return the top-level module names a Python file imports.
+
+    Parsed with ast, so a docstring or comment line that happens to start
+    with "from" or "import" is not mistaken for an import. Relative imports
+    are skipped, and so is an import with a dep-optional comment on any of
+    its lines (a guarded import with a working fallback). A file that does
+    not parse falls back to a line scan, with a warning.
+    """
+    src = open(path, encoding='utf-8', errors='replace').read()
+    lines = src.split('\n')          # ast counts lines on \n only
+    names = set()
+    try:
+        tree = ast.parse(src, filename=path)
+    except SyntaxError as e:
+        print(f'WARN {path}: does not parse ({e.msg}); scanning lines',
+              file=sys.stderr)
+        for line in lines:
+            if 'dep-optional' in line:
+                continue
+            m = re.match(r'\s*(?:import|from)\s+([A-Za-z_][A-Za-z0-9_]*)', line)
+            if m:
+                names.add(m.group(1))
+        return names
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            mods = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            mods = [node.module]
+        else:
+            continue
+        span = lines[node.lineno - 1:node.end_lineno]
+        if any('dep-optional' in line for line in span):
+            continue
+        names.update(m.split('.')[0] for m in mods)
+    return names
 
 
 def fetch(url, dest):
@@ -103,12 +143,7 @@ def main():
         for py in glob.glob(os.path.join(pkg_dir, '**', '*.py'), recursive=True):
             if os.path.basename(py) == 'setup.py':
                 continue                             # packaging, not runtime
-            for line in open(py, encoding='utf-8', errors='replace'):
-                if 'dep-optional' in line:
-                    continue     # guarded import with a working fallback
-                m = re.match(r'\s*(?:import|from)\s+([A-Za-z_][A-Za-z0-9_]*)', line)
-                if m:
-                    imports.add(m.group(1))
+            imports |= top_level_imports(py)
         for mod in sorted(imports):
             if mod in IGNORE_IMPORTS or mod == pkg or mod.startswith('_'):
                 continue
