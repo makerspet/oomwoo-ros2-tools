@@ -23,10 +23,21 @@ from oomwoo_coverage.coverage_planner_node import (
     _dilate,
     _flood_fill,
     _nearest_true,
+    _peel_off_zone,
     _pt_in_zones,
     DEFAULT_TICK_HZ,
     tick_rate_hz,
 )
+
+
+def test_peel_off_zone_is_where_the_robot_is():
+    # a transit target 1.5 m past the contact must not become the pocket
+    assert _peel_off_zone((-0.85, 1.80, 0.1)[:2], (0.626, 1.769)) == (-0.85, 1.80)
+
+
+def test_peel_off_zone_falls_back_to_the_target_without_a_pose():
+    assert _peel_off_zone(None, (0.626, 1.769)) == (0.626, 1.769)
+    assert _peel_off_zone(None, None) is None
 
 
 def test_pt_in_zones_inside_and_outside():
