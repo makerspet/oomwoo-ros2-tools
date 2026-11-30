@@ -7,7 +7,8 @@
 #   RUNS=3 ./run_coverage_regression.sh    # repeat 3x and report the spread
 #
 # Exit codes: 0 = all runs pass, 1 = a run missed its targets,
-#             2 = measurement invalid (sim unstable on this host).
+#             2 = measurement invalid (sim unstable on this host, or the
+#                 cleaning job never started, e.g. Nav2 did not come up).
 set -eo pipefail
 
 source /opt/ros/jazzy/setup.bash
@@ -65,8 +66,8 @@ if [ "$RUNS" -gt 1 ]; then
   python3 - "$REPORT_DIR" <<'PY'
 import json, glob, statistics as st, sys
 allr = [json.load(open(p)) for p in sorted(glob.glob(sys.argv[1] + '/run*.json'))]
-# only valid measurements enter the spread; a clock_dead/unstable run's partial
-# coverage is meaningless and must not pollute min/max/mean
+# only valid measurements enter the spread; a clock_dead/unstable/never-started
+# run's partial coverage is meaningless and must not pollute min/max/mean
 rs = [r for r in allr if r.get('measurement_valid', True)]
 invalid = len(allr) - len(rs)
 for k in ('coverage', 'efficiency_at_target', 'efficiency_final'):
@@ -76,10 +77,11 @@ for k in ('coverage', 'efficiency_at_target', 'efficiency_final'):
     print(f"  {k:11}: min={min(v):.4f} max={max(v):.4f} mean={st.mean(v):.4f}"
           + (f" stdev={st.stdev(v):.4f}" if len(v) > 1 else ""))
 print(f"  passes     : {sum(r['pass'] for r in allr)}/{len(allr)}"
-      f"  invalid(unstable/clock): {invalid}")
+      f"  invalid(unstable/clock/not started): {invalid}")
 PY
 fi
 echo "[run] overall exit: $WORST  (0=PASS, 1=target missed — check end_reason:" \
      "wall_timeout means the host ran out of real time, coverage is still valid;" \
-     "2=measurement invalid, sim unstable/clock stalled on this host)"
+     "2=measurement invalid: sim unstable/clock stalled on this host, or the" \
+     "cleaning job never started)"
 exit $WORST

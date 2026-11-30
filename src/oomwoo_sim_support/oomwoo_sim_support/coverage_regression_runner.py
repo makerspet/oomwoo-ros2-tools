@@ -30,9 +30,12 @@ sim that never starts or freezes can't hang the run. Emits a machine-parseable
 COVERAGE_SUMMARY line, writes a JSON report, exits 0 iff the run passes.
 
 Exit codes: 0 = pass, 1 = target missed (a real coverage result), 2 = the
-measurement is invalid (sim_unstable = ground-truth pose teleported, or
-clock_dead = the sim clock stalled). A wall_timeout is exit 1 with
-measurement_valid=true: the coverage so far is real, the host was just slow.
+measurement is invalid (sim_unstable = ground-truth pose teleported,
+clock_dead = the sim clock stalled, or job_never_started = the planner never
+reported cleaning_active, e.g. Nav2 did not come up, so the "coverage" is only
+the disk around the spawn point). A wall_timeout (of a job that started) is
+exit 1 with measurement_valid=true: the coverage so far is real, the host was
+just slow.
 Intended to be launched alongside coverage_regression.launch.py.
 """
 
@@ -51,6 +54,25 @@ from rclpy.qos import (
 )
 
 from std_msgs.msg import Bool, Float32
+
+
+def classify_end(reason, sweep_started, sim_unstable, clock_dead):
+    """
+    Return (end_reason, measurement_valid) for a finished run.
+
+    A pose teleport or a stalled clock make the numbers untrustworthy. So does
+    a cleaning job that never started: without cleaning_active from the
+    planner the robot never left its spawn point, the meter only stamped the
+    disk around it, and the plateau that ends such a run is a bring-up
+    failure, not a coverage result.
+    """
+    if sim_unstable:
+        return 'sim_unstable', False
+    if clock_dead:
+        return reason, False
+    if not sweep_started:
+        return 'job_never_started', False
+    return reason, True
 
 
 class CoverageRunner(Node):
@@ -206,11 +228,12 @@ class CoverageRunner(Node):
                 reason = 'max_time'
                 break
 
-        if self.sim_unstable:
-            reason = 'sim_unstable'
-        # a dead clock or a pose teleport both mean the numbers can't be
-        # trusted; a wall timeout does not (the coverage so far is real)
-        invalid = self.sim_unstable or getattr(self, 'measurement_invalid', False)
+        # a dead clock, a pose teleport or a job that never started all mean
+        # the numbers can't be trusted; a wall timeout does not (the coverage
+        # so far is real)
+        reason, valid = classify_end(reason, self.sweep_started, self.sim_unstable,
+                                     self.measurement_invalid)
+        invalid = not valid
         # gate efficiency = at the target crossing (the contract condition);
         # if the target was never crossed the final value is all there is.
         gate_eff = self.eff_at_target if self.target_crossed else self.efficiency
@@ -242,6 +265,15 @@ class CoverageRunner(Node):
         if invalid:
             # Invalid measurement, NOT a behavior failure: distinct exit code
             # so CI/users don't read a physics glitch as a coverage regression.
+            if reason == 'job_never_started':
+                self.get_logger().error(
+                    'COVERAGE_SUMMARY MEASUREMENT INVALID (job_never_started: '
+                    'the planner never reported cleaning_active; look in the '
+                    "launch log for the planner's 'waiting for "
+                    "navigate_to_pose server...' or 'waiting for robot pose "
+                    f"(amcl)...' lines). coverage={result['coverage']:.4f} "
+                    '(informational only)')
+                return 2
             why = ('sim unstable: ground-truth pose teleported'
                    if self.sim_unstable else f'sim clock stalled ({reason})')
             self.get_logger().error(
