@@ -26,6 +26,7 @@ from oomwoo_coverage.coverage_planner_node import (
     _nearest_true,
     _peel_off_zone,
     _pt_in_zones,
+    _rejection_warning_due,
     DEFAULT_TICK_HZ,
     tick_rate_hz,
 )
@@ -291,3 +292,12 @@ def test_tick_hz_rejects_unusable_values():
     for bad in (0, 0.0, -5.0, 0.5, 1e-300, 101.0, 1e6, float('nan'),
                 float('inf'), None, 'x'):
         assert tick_rate_hz(bad) == DEFAULT_TICK_HZ
+
+
+def test_rejection_warning_waits_out_a_normal_bring_up():
+    # healthy bring-ups rejected goals for up to about 5 s
+    assert not _rejection_warning_due(5.0, None)
+    assert not _rejection_warning_due(14.9, None)
+    assert _rejection_warning_due(15.0, None)
+    assert not _rejection_warning_due(80.0, 59.0)
+    assert _rejection_warning_due(80.0, 60.0)

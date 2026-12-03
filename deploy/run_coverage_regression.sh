@@ -8,7 +8,8 @@
 #
 # Exit codes: 0 = all runs pass, 1 = a run missed its targets,
 #             2 = measurement invalid (sim unstable on this host, or the
-#                 cleaning job never started, e.g. Nav2 did not come up).
+#                 cleaning job never started or never moved, e.g. Nav2
+#                 did not come up).
 set -eo pipefail
 
 source /opt/ros/jazzy/setup.bash
@@ -77,11 +78,11 @@ for k in ('coverage', 'efficiency_at_target', 'efficiency_final'):
     print(f"  {k:11}: min={min(v):.4f} max={max(v):.4f} mean={st.mean(v):.4f}"
           + (f" stdev={st.stdev(v):.4f}" if len(v) > 1 else ""))
 print(f"  passes     : {sum(r['pass'] for r in allr)}/{len(allr)}"
-      f"  invalid(unstable/clock/not started): {invalid}")
+      f"  invalid(unstable/clock/not started/not moved): {invalid}")
 PY
 fi
 echo "[run] overall exit: $WORST  (0=PASS, 1=target missed — check end_reason:" \
      "wall_timeout means the host ran out of real time, coverage is still valid;" \
      "2=measurement invalid: sim unstable/clock stalled on this host, or the" \
-     "cleaning job never started)"
+     "cleaning job never started or never moved)"
 exit $WORST
