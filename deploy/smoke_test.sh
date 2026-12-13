@@ -26,6 +26,9 @@ export ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-91} ROS_LOCALHOST_ONLY=1
 PASS=0; FAIL=0
 ok(){ echo "  PASS  $1"; PASS=$((PASS+1)); }
 no(){ echo "  FAIL  $1"; FAIL=$((FAIL+1)); }
+# The launches below start with env --default-signal=INT: a job started with & in
+# a non-interactive shell inherits SIGINT ignored, and ros2 launch only reacts to
+# SIGINT when Python has a handler for it.
 kill_sim(){ kill -INT "${1:-0}" 2>/dev/null || true; sleep 3;
             pkill -9 -x "gz sim" 2>/dev/null || true; pkill -9 ruby 2>/dev/null || true; sleep 2; }
 
@@ -54,7 +57,7 @@ if timeout 30 ros2 launch oomwoo_gazebo world.launch.py --show-args 2>&1 | grep 
 else no "world.launch.py missing headless arg"; fi
 
 echo "== 5. headless sim + bumper contact =="
-ros2 launch oomwoo_sim_support sim_bringup.launch.py with_nav:=false gui:=false \
+env --default-signal=INT ros2 launch oomwoo_sim_support sim_bringup.launch.py with_nav:=false gui:=false \
     robot_model:=oomwoo_one > /tmp/smoke_sim.log 2>&1 &
 SIM=$!
 UP=0; for i in $(seq 1 70); do
@@ -71,7 +74,7 @@ else no "headless sim did not come up (see /tmp/smoke_sim.log)"; fi
 kill_sim "$SIM"
 
 echo "== 6. coverage cleaning makes progress =="
-ros2 launch oomwoo_sim_support coverage_regression.launch.py > /tmp/smoke_cov.log 2>&1 &
+env --default-signal=INT ros2 launch oomwoo_sim_support coverage_regression.launch.py > /tmp/smoke_cov.log 2>&1 &
 COV=$!
 UP=0; for i in $(seq 1 80); do
   ros2 topic list 2>/dev/null | grep -q /coverage_meter/ratio && { UP=1; break; }; sleep 1; done

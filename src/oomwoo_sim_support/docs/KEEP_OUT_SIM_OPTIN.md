@@ -55,3 +55,22 @@ of a forbidden destination, so a separate goal-admission check is
 mandatory. Reactive room coverage via cmd_vel bypasses Nav2 filters:
 it needs its OWN no-go guard and exclusive, watchdog-protected motor
 command source. Never use on a physical robot before safety review.
+
+## Coverage regression with a keepout mask
+
+`coverage_regression.launch.py` forwards `keepout_mask:=/absolute/mask.yaml`
+to `sim_bringup.launch.py`, and remaps the coverage planner's
+`keepout_filter_mask` input to the same mask topic. The planner then keeps
+its waypoints and gap-fill targets at least `robot_radius` from every no-go
+cell. That filters the plan only; it is not the independent admission gate
+or the exclusive motor command source asked for above.
+
+What it does not cover:
+- the robot drives straight between targets, and after skipping covered
+  waypoints it heads for the next one directly; those lines are not
+  checked against the mask;
+- a target counts as reached up to `reach_tol` (0.12 m) early;
+- Nav2 may turn in place at the start of a transit;
+- bumper escapes back up and turn without consulting the mask.
+
+The coverage meter still counts a zone's floor as serviceable.

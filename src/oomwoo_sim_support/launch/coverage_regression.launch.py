@@ -32,6 +32,8 @@ from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 
+from oomwoo_sim_support.keepout_config import MASK_TOPIC as KEEPOUT_MASK_TOPIC
+
 
 def generate_launch_description() -> LaunchDescription:
     pkg_sim = get_package_share_directory('oomwoo_sim_support')
@@ -76,6 +78,11 @@ def generate_launch_description() -> LaunchDescription:
         # reactive-executor tuning (only used when executor:=reactive)
         DeclareLaunchArgument('v_cruise', default_value='0.35'),
         DeclareLaunchArgument('min_transit_len', default_value='0.7'),
+        # absolute path to a sim-only keepout mask YAML (see
+        # docs/KEEP_OUT_SIM_OPTIN.md); empty = off. Nav2's costmaps get the
+        # KeepoutFilter and the coverage planner gets the same mask, so the
+        # reactive executor, which drives /cmd_vel past Nav2, also stays out.
+        DeclareLaunchArgument('keepout_mask', default_value=''),
     ]
     robot_radius = ParameterValue(
         LaunchConfiguration('robot_radius'), value_type=float)
@@ -97,6 +104,7 @@ def generate_launch_description() -> LaunchDescription:
             'yaw': LaunchConfiguration('yaw'),
             'robot_model': LaunchConfiguration('robot_model'),
             'gui': LaunchConfiguration('gui'),
+            'keepout_mask': LaunchConfiguration('keepout_mask'),
         }.items())
 
     coverage_meter = Node(
@@ -132,7 +140,8 @@ def generate_launch_description() -> LaunchDescription:
         remappings=[('map', '/map'),
                     ('coverage_ratio', '/coverage_meter/ratio'),
                     ('covered_grid', '/coverage_meter/covered_grid'),
-                    ('navigate_to_pose', '/navigate_to_pose')])
+                    ('navigate_to_pose', '/navigate_to_pose'),
+                    ('keepout_filter_mask', KEEPOUT_MASK_TOPIC)])
 
     # No fixed timers: the meter self-gates on /map + /ground_truth, and the
     # planner self-gates on /amcl_pose + the Nav2 action server (retrying until

@@ -40,6 +40,7 @@ planner under test consumes the same grid the grader scores with, so the
 sim pass certifies the sweep + the harness loop, not a standalone estimator.
 """
 
+import math
 from typing import List, Optional
 
 from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, Twist
@@ -74,6 +75,11 @@ FREE = 0
 UNKNOWN = -1
 # cells with occupancy >= OCC_THRESH are treated as obstacle
 OCC_THRESH = 50
+# planner tick (executor) rate. The reactive executor publishes /cmd_vel from
+# this tick, and each tick that publishes nothing adds one period to the age
+# of the standing command.
+DEFAULT_TICK_HZ = 20.0
+TICK_HZ_RANGE = (1.0, 100.0)    # usable tick_hz values, Hz
 
 
 def latched_qos() -> QoSProfile:
@@ -134,6 +140,9 @@ class CoveragePlanner(Node):
         self.robot_xy = None            # latest robot pose (map frame), for seeding
         self.ext_ratio = 0.0            # coverage %, from the coverage_meter
         self.plan_started = False       # a goal is in flight or accepted
+        self.goals_rejected = 0         # navigate_to_pose rejections in a row
+        self.rejected_since = None      # first rejection of the current streak
+        self.rejected_warned = None     # last warning about the streak
         self.finished = False
         self.cached_poses = None        # boustrophedon plan, computed once
         self.last_attempt = None        # time of last goal send (for retry)
@@ -178,6 +187,9 @@ class CoveragePlanner(Node):
         self.tf_listener = TransformListener(self.tf_buffer, self)
         self.declare_parameter('max_retries', 3)
         self.max_retries = self.get_parameter('max_retries').value
+        # True while the last pass command the reactive executor published is
+        # non-zero, i.e. the base may still be driving on it
+        self._pass_cmd_live = False
         self.awaiting = False
         self.wp_retries = 0
         self.next_send = None
@@ -261,7 +273,8 @@ class CoveragePlanner(Node):
         # RViz connects. Cheap (a few hundred poses every 2 s).
         self.plan_pub = self.create_publisher(Path, '~/plan', latched_qos())
         self.create_timer(2.0, self._publish_plan)
-        # only used by the wedge escape, while no Nav2 goal is active
+        # the reactive executor's pass commands and the wedge escape, both only
+        # while no Nav2 goal is active
         self.cmd_pub = self.create_publisher(Twist, 'cmd_vel', 10)
         # which bumper is pressed decides which way to peel off (_escape_angular)
         self.create_subscription(Contacts, 'bumper_left/contact', self._bump_left_cb, 10)
@@ -271,8 +284,19 @@ class CoveragePlanner(Node):
 
         # opt-in stack health heartbeat (health_component_id; off by default)
         self.health = HealthBeat(self)
-        # 5 Hz coverage accounting; planning kicks off once the map arrives
-        self.create_timer(0.2, self._tick)
+        # the executor runs on this timer (default 20 Hz): plan start once the map
+        # arrives, escapes, Nav2 goal dispatch and watchdog, the reactive drive.
+        # Every timeout in the tick path is clock based; tick_hz sets how often
+        # they are checked (a deadline is acted on up to one period late) and
+        # how often the reactive executor publishes /cmd_vel.
+        self.declare_parameter('tick_hz', DEFAULT_TICK_HZ)
+        raw_hz = self.get_parameter('tick_hz').value
+        self.tick_hz = tick_rate_hz(raw_hz)
+        if self.tick_hz != raw_hz:
+            self.get_logger().warn(
+                f'tick_hz={raw_hz!r} is outside {TICK_HZ_RANGE[0]:g}-'
+                f'{TICK_HZ_RANGE[1]:g} Hz; using {self.tick_hz} Hz')
+        self.create_timer(1.0 / self.tick_hz, self._tick)
         self.get_logger().info('coverage_planner up; waiting for /map')
 
     # ---------------------------------------------------------------- maps
@@ -290,23 +314,31 @@ class CoveragePlanner(Node):
         data = np.asarray(msg.data, dtype=np.int16).reshape(
             msg.info.height, msg.info.width)
         self.keepout = data >= OCC_THRESH
+        self.get_logger().info(
+            f'keepout mask: {int(self.keepout.sum())} no-go cells')
         if self.map_msg is not None:
             self._build_masks()
+            if self.plan_started:
+                self.get_logger().warn(
+                    'keepout mask arrived after the plan started; only gap-fill '
+                    'targets will respect it')
+            elif self.cached_poses is not None:
+                # built before the mask came: rebuild it on the next start attempt
+                self.cached_poses = None
 
     def _build_masks(self) -> None:
         info = self.map_msg.info
         h, w = info.height, info.width
         grid = np.asarray(self.map_msg.data, dtype=np.int16).reshape(h, w)
-
-        obstacle = grid >= OCC_THRESH
-        unknown = grid == UNKNOWN
-        # inflate obstacles + unknown by robot radius so the center path is safe
+        keepout = self.keepout
+        if keepout is not None and keepout.shape != grid.shape:
+            self.get_logger().warn(
+                f'keepout mask {keepout.shape[1]}x{keepout.shape[0]} does not '
+                f'match the map {w}x{h}; ignoring it')
+            keepout = None
         infl = max(1, int(round(self.robot_radius / info.resolution)))
-        blocked = _dilate(obstacle | unknown, infl)
-        free = (grid == FREE) & ~blocked
-
-        if self.keepout is not None and self.keepout.shape == free.shape:
-            free &= ~self.keepout
+        free = _free_mask(grid, infl, keepout,
+                          self.robot_radius / info.resolution)
 
         self.free_mask = free
         self.total_free_cells = int(free.sum())
@@ -718,8 +750,23 @@ class CoveragePlanner(Node):
         handle = fut.result()
         if not handle.accepted:
             self.awaiting = False       # Nav2 busy/not-ready -> retry same wp
-            self.next_send = self.get_clock().now()
+            now = self.get_clock().now()
+            self.next_send = now
+            if self.rejected_since is None:
+                self.rejected_since = now
+            self.goals_rejected += 1
+            streak = self._elapsed(self.rejected_since)
+            since_warn = (None if self.rejected_warned is None
+                          else self._elapsed(self.rejected_warned))
+            if _rejection_warning_due(streak, since_warn):
+                self.rejected_warned = now
+                self.get_logger().warn(
+                    f'navigate_to_pose has rejected every goal for {streak:.0f} s '
+                    f'({self.goals_rejected} goals); is bt_navigator active?')
             return
+        self.goals_rejected = 0
+        self.rejected_since = None
+        self.rejected_warned = None
         if getattr(self, 'cancel_on_accept', False):
             # stop_at_target fired while this goal was in flight: kill it now
             self.cancel_on_accept = False
@@ -832,6 +879,7 @@ class CoveragePlanner(Node):
             # zero Twist and clear the escape window, else the last command
             # (-0.12 m/s) stands with nothing downstream to zero it.
             self.cmd_pub.publish(Twist())
+            self._pass_cmd_live = False
             self.escape_until = None
             if self.goal_handle is not None:
                 self.goal_handle.cancel_goal_async()
@@ -858,6 +906,7 @@ class CoveragePlanner(Node):
                 self.cmd_pub.publish(tw)
                 return
             self.cmd_pub.publish(tw)    # zero twist: stop cleanly
+            self._pass_cmd_live = False
             self.escape_until = None
             self.next_send = self.get_clock().now() + rclpy.duration.Duration(
                 seconds=1.0)
@@ -875,11 +924,13 @@ class CoveragePlanner(Node):
             self.consecutive_skips = 0
             target = self.cached_poses[self.wp_index] \
                 if self.wp_index < len(self.cached_poses) else None
-            if target is not None:
-                tx = target.pose.position.x
-                ty = target.pose.position.y
-                if not _pt_in_zones(tx, ty, self.wedge_zones):
-                    self.wedge_zones.append((tx, ty, self.wedge_avoid_radius))
+            pose = self._robot_pose()
+            zone = _peel_off_zone(
+                pose[:2] if pose is not None else None,
+                (target.pose.position.x, target.pose.position.y)
+                if target is not None else None)
+            if zone is not None and not _pt_in_zones(*zone, self.wedge_zones):
+                self.wedge_zones.append((*zone, self.wedge_avoid_radius))
             self.escapes_done += 1
             self._escape_az = self._escape_angular()
             self._bump_left_held_since = None
@@ -985,6 +1036,18 @@ class CoveragePlanner(Node):
             self.next_send = self.get_clock().now()
         return True
 
+    def _stop_pass_cmd(self) -> None:
+        """
+        Publish one zero Twist if a reactive pass command may still be driving.
+
+        Ticks that publish nothing leave the last command standing, so every
+        place the executor stops commanding (Nav2 hand-over, no pose, end of
+        coverage) calls this. Once per stop: no repeated zeros while idle.
+        """
+        if self._pass_cmd_live:
+            self.cmd_pub.publish(Twist())
+            self._pass_cmd_live = False
+
     def _tick_reactive(self) -> None:
         """Reactive executor: drive passes on /cmd_vel, transits via Nav2."""
         # a transit (Nav2) goal may be in flight — let Nav2 finish or skip it
@@ -996,8 +1059,14 @@ class CoveragePlanner(Node):
             return
         pose = self._robot_pose()
         if pose is None:
+            # no pose, no closed loop: don't keep driving on a stale command
+            self._stop_pass_cmd()
             return
         if not self._advance_to_target():
+            # coverage complete: nothing will command the base again. (A
+            # gap-fill restart continues driving next tick, so no zero there.)
+            if self.finished:
+                self._stop_pass_cmd()
             return
         target = self.cached_poses[self.wp_index]
         tx, ty = target.pose.position.x, target.pose.position.y
@@ -1006,6 +1075,9 @@ class CoveragePlanner(Node):
         dist = (dx * dx + dy * dy) ** 0.5
         # long inter-cell hop: route via Nav2 (avoid plowing through furniture)
         if dist > self.min_transit_len:
+            # /cmd_vel is handed to Nav2 (or nobody while the server is not
+            # ready): the last pass command must not keep driving meanwhile
+            self._stop_pass_cmd()
             if self.nav_client.server_is_ready():
                 self._send_goal_to(target)
             return
@@ -1047,9 +1119,34 @@ class CoveragePlanner(Node):
                     v = max(0.08, min(v, self.v_cruise * dist / 0.4))
             tw.linear.x = v
         self.cmd_pub.publish(tw)
+        self._pass_cmd_live = tw.linear.x != 0.0 or tw.angular.z != 0.0
+
+
+# ------------------------------------------------------------- parameters
+def tick_rate_hz(hz) -> float:
+    """Return hz as a float if it is a usable tick rate (in TICK_HZ_RANGE), else the default."""
+    try:
+        hz = float(hz)
+    except (TypeError, ValueError):
+        return DEFAULT_TICK_HZ
+    if not TICK_HZ_RANGE[0] <= hz <= TICK_HZ_RANGE[1]:    # also rejects nan
+        return DEFAULT_TICK_HZ
+    return hz
 
 
 # ------------------------------------------------------------- numpy helpers
+def _rejection_warning_due(streak_s: float, since_warn_s) -> bool:
+    """
+    Return True when a streak of rejected goals is worth a warning.
+
+    A normal bring-up rejects goals for a few seconds while bt_navigator is
+    still inactive, so warn once the streak reaches 15 s, then every 60 s.
+    """
+    if since_warn_s is None:
+        return streak_s >= 15.0
+    return since_warn_s >= 60.0
+
+
 def _wrap(a: float) -> float:
     """Wrap an angle to [-pi, pi]."""
     return (a + np.pi) % (2 * np.pi) - np.pi
@@ -1073,6 +1170,55 @@ def _dilate(mask: np.ndarray, radius: int) -> np.ndarray:
         shifted[:, 1:] |= out[:, :-1]
         shifted[:, :-1] |= out[:, 1:]
         out = shifted
+    return out
+
+
+def _peel_off_zone(robot_xy, target_xy):
+    """
+    Return the centre of the no-go pocket for a held-bumper peel-off.
+
+    The pocket goes where the robot is pressed, not around the waypoint it was
+    driving to: during a Nav2 transit or a long pass that waypoint can be
+    metres past the contact, and a disk around it would prune floor the robot
+    never reached. The target is only the fallback when there is no pose.
+    """
+    if robot_xy is not None:
+        return (float(robot_xy[0]), float(robot_xy[1]))
+    if target_xy is not None:
+        return (float(target_xy[0]), float(target_xy[1]))
+    return None
+
+
+def _free_mask(grid: np.ndarray, infl: int, keepout=None,
+               keepout_r: float = 0.0) -> np.ndarray:
+    """
+    Return the cells the robot centre may use.
+
+    Obstacles and unknown cells are grown by `infl` cells as before. Keepout
+    (no-go) cells are grown by a disk instead: every cell whose centre is
+    closer than `keepout_r` cells to a no-go cell's edge is blocked, so a
+    waypoint never puts a robot of that radius over the zone, including at
+    cells diagonal to a corner.
+    """
+    blocked = _dilate((grid >= OCC_THRESH) | (grid == UNKNOWN), infl)
+    if keepout is not None:
+        blocked = blocked | _dilate_disk(keepout, keepout_r)
+    return (grid == FREE) & ~blocked
+
+
+def _dilate_disk(mask: np.ndarray, r_cells: float) -> np.ndarray:
+    """Grow mask by every cell whose centre is within r_cells of a True cell's edge."""
+    out = mask.copy()
+    h, w = mask.shape
+    n = int(math.ceil(r_cells + 0.5))
+    for dy in range(-n, n + 1):
+        for dx in range(-n, n + 1):
+            if abs(dy) >= h or abs(dx) >= w:
+                continue
+            if math.hypot(max(abs(dx) - 0.5, 0.0), max(abs(dy) - 0.5, 0.0)) >= r_cells:
+                continue
+            out[max(dy, 0):h + min(dy, 0), max(dx, 0):w + min(dx, 0)] |= \
+                mask[max(-dy, 0):h + min(-dy, 0), max(-dx, 0):w + min(-dx, 0)]
     return out
 
 

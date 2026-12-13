@@ -11,7 +11,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Unit tests for the boustrophedon planner's grid helpers."""
+"""Unit tests for the boustrophedon planner's grid helpers and reactive tick."""
+
+from types import SimpleNamespace
 
 import numpy as np
 
@@ -20,9 +22,60 @@ from oomwoo_coverage.coverage_planner_node import (
     _decompose_cells,
     _dilate,
     _flood_fill,
+    _free_mask,
     _nearest_true,
+    _peel_off_zone,
     _pt_in_zones,
+    _rejection_warning_due,
+    DEFAULT_TICK_HZ,
+    tick_rate_hz,
 )
+
+
+def test_peel_off_zone_is_where_the_robot_is():
+    # a transit target 1.5 m past the contact must not become the pocket
+    assert _peel_off_zone((-0.85, 1.80, 0.1)[:2], (0.626, 1.769)) == (-0.85, 1.80)
+
+
+def test_peel_off_zone_falls_back_to_the_target_without_a_pose():
+    assert _peel_off_zone(None, (0.626, 1.769)) == (0.626, 1.769)
+    assert _peel_off_zone(None, None) is None
+
+
+def test_free_mask_keeps_the_body_out_of_obstacles_and_keepout():
+    grid = np.zeros((20, 20), dtype=np.int16)          # all FREE
+    grid[0, :] = 100                                   # a wall along row 0
+    keepout = np.zeros((20, 20), dtype=bool)
+    keepout[10, 10] = True                             # one no-go cell
+    free = _free_mask(grid, 3, keepout, 3.6)           # r 0.18 m at 0.05 m
+    assert not free[3, 5] and free[4, 5]               # 3 cells off the wall
+    assert not free[10, 10] and not free[10, 14] and not free[6, 10]
+    assert free[10, 15] and free[5, 10]                # just past the radius
+    assert _free_mask(grid, 3)[10, 10]                 # no mask, no no-go
+
+
+def test_keepout_disk_covers_the_diagonal():
+    # a 4-neighbour (diamond) growth would leave (12, 13) free; its centre is
+    # 0.125 x 0.075 m from the no-go cell's edge, 0.146 m < r 0.18 m
+    keepout = np.zeros((20, 20), dtype=bool)
+    keepout[10, 10] = True
+    free = _free_mask(np.zeros((20, 20), dtype=np.int16), 1, keepout, 3.6)
+    assert not free[12, 13] and not free[13, 12]
+    assert free[13, 14]                                # 0.175 x 0.125 m: clear
+
+
+def test_keepout_disk_on_a_grid_smaller_than_the_disk():
+    keepout = np.zeros((3, 4), dtype=bool)
+    keepout[1, 1] = True
+    free = _free_mask(np.zeros((3, 4), dtype=np.int16), 0, keepout, 3.6)
+    assert not free.any()
+
+
+def test_free_mask_without_keepout_is_unchanged():
+    grid = np.zeros((10, 10), dtype=np.int16)
+    grid[5, 5] = -1                                    # unknown counts as blocked
+    free = _free_mask(grid, 2)
+    assert not free[5, 5] and not free[5, 7] and free[5, 8]
 
 
 def test_pt_in_zones_inside_and_outside():
@@ -125,3 +178,126 @@ def test_nearest_true_prefers_close_cells():
     mask[9, 9] = True
     assert _nearest_true(mask, cx=4, cy=4) == (3, 3)
     assert _nearest_true(np.zeros((4, 4), dtype=bool), 1, 1, max_r=3) is None
+
+
+class _FakeNav:
+    def __init__(self, ready=True):
+        self.ready = ready
+
+    def server_is_ready(self):
+        return self.ready
+
+
+def _reactive_stub(dist, live, ready=True, pose='ok', finished=False, advance=True):
+    """Build a CoveragePlanner stand-in with just what _tick_reactive touches."""
+    from types import MethodType
+
+    from geometry_msgs.msg import PoseStamped
+    from oomwoo_coverage.coverage_planner_node import CoveragePlanner
+
+    sent, published = [], []
+    target = PoseStamped()
+    target.pose.position.x = dist
+    me = SimpleNamespace(
+        awaiting=False, goal_deadline=None, finished=finished, wp_index=0,
+        cached_poses=[target], min_transit_len=1.0, reach_tol=0.12,
+        _pass_cmd_live=live, nav_client=_FakeNav(ready),
+        cmd_pub=SimpleNamespace(publish=published.append),
+        _maybe_wedge_escape=lambda: False,
+        _robot_pose=lambda: (0.0, 0.0, 0.0) if pose == 'ok' else None,
+        _advance_to_target=lambda: advance,
+        _send_goal_to=sent.append)
+    me._stop_pass_cmd = MethodType(CoveragePlanner._stop_pass_cmd, me)
+    return me, MethodType(CoveragePlanner._tick_reactive, me), sent, published
+
+
+def test_transit_dispatch_zeroes_live_pass_command():
+    me, tick, sent, published = _reactive_stub(dist=3.0, live=True)
+    tick()
+    assert len(sent) == 1
+    assert len(published) == 1
+    assert published[0].linear.x == 0.0 and published[0].angular.z == 0.0
+    assert not me._pass_cmd_live
+
+
+def test_transit_without_live_command_publishes_nothing():
+    _, tick, sent, published = _reactive_stub(dist=3.0, live=False)
+    tick()
+    assert len(sent) == 1 and published == []
+
+
+def test_transit_with_server_not_ready_still_zeroes_once():
+    me, tick, sent, published = _reactive_stub(dist=3.0, live=True, ready=False)
+    tick()
+    tick()
+    assert sent == [] and len(published) == 1
+
+
+def test_no_pose_zeroes_live_pass_command():
+    _, tick, _, published = _reactive_stub(dist=0.5, live=True, pose=None)
+    tick()
+    assert len(published) == 1
+
+
+def test_reached_waypoint_tick_is_silent_and_the_transit_tick_zeroes():
+    from geometry_msgs.msg import PoseStamped
+
+    me, tick, sent, published = _reactive_stub(dist=0.05, live=True)
+    far = PoseStamped()
+    far.pose.position.x = 3.0
+    me.cached_poses.append(far)
+    tick()      # within reach_tol: only the index moves, the command stands
+    assert published == [] and me.wp_index == 1 and me._pass_cmd_live
+    tick()      # next target is a transit: zero, then the goal
+    assert len(sent) == 1 and len(published) == 1 and not me._pass_cmd_live
+
+
+def test_coverage_complete_zeroes_but_gapfill_restart_does_not():
+    _, tick, _, published = _reactive_stub(
+        dist=0.5, live=True, advance=False, finished=True)
+    tick()
+    assert len(published) == 1
+    _, tick, _, published = _reactive_stub(
+        dist=0.5, live=True, advance=False, finished=False)
+    tick()
+    assert published == []
+
+
+def test_normal_pass_tick_keeps_driving_and_marks_command_live():
+    me, tick, _, published = _reactive_stub(dist=0.5, live=False)
+    me.v_cruise, me.rotate_speed, me.k_heading, me.align_tol = 0.3, 1.0, 1.5, 0.3
+    me.no_progress_sec = 10.0
+    me._drive_best_dist = None
+    me._drive_progress_t = None
+    me._elapsed = lambda t: 0.0
+    me.get_clock = lambda: SimpleNamespace(now=lambda: 0)
+    tick()
+    assert len(published) == 1 and published[0].linear.x == 0.3
+    assert me._pass_cmd_live
+
+
+def test_tick_hz_default_is_20():
+    assert DEFAULT_TICK_HZ == 20.0
+    assert tick_rate_hz(5.0) == 5.0
+    assert 1.0 / tick_rate_hz(DEFAULT_TICK_HZ) == 0.05
+
+
+def test_tick_rate_hz_accepts_values_in_range():
+    assert tick_rate_hz(20.0) == 20.0
+    assert tick_rate_hz(20) == 20.0
+    assert tick_rate_hz(1.0) == 1.0 and tick_rate_hz(100.0) == 100.0
+
+
+def test_tick_hz_rejects_unusable_values():
+    for bad in (0, 0.0, -5.0, 0.5, 1e-300, 101.0, 1e6, float('nan'),
+                float('inf'), None, 'x'):
+        assert tick_rate_hz(bad) == DEFAULT_TICK_HZ
+
+
+def test_rejection_warning_waits_out_a_normal_bring_up():
+    # healthy bring-ups rejected goals for up to about 5 s
+    assert not _rejection_warning_due(5.0, None)
+    assert not _rejection_warning_due(14.9, None)
+    assert _rejection_warning_due(15.0, None)
+    assert not _rejection_warning_due(80.0, 59.0)
+    assert _rejection_warning_due(80.0, 60.0)
