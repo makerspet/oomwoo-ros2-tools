@@ -23,7 +23,8 @@ scores the run against the cleaning-jobs acceptance metrics:
 
 Reaching the coverage target is the PASS GATE, not a stop condition: the sweep
 runs to completion so the coverage number is uncapped. The run ends when the
-planner reports the sweep done (cleaning_active latched False -> sweep_complete),
+planner reports the sweep done (cleaning_active latched False -> sweep_complete;
+False while ~/status says "paused" only means that the job waits for ~/resume),
 or coverage plateaus for PLATEAU_S of sim time, or MAX_SIM_TIME is hit; two
 wall-clock backstops (wall_timeout, clock_dead) also bound it in real time so a
 sim that never starts or freezes can't hang the run. Emits a machine-parseable
@@ -55,7 +56,7 @@ from rclpy.qos import (
     QoSReliabilityPolicy,
 )
 
-from std_msgs.msg import Bool, Float32
+from std_msgs.msg import Bool, Float32, String
 
 
 def classify_end(reason, sweep_started, sim_unstable, clock_dead, moved=True):
@@ -136,12 +137,16 @@ class CoverageRunner(Node):
         self.sweep_complete = False
         self.create_subscription(
             Bool, '/coverage_planner/cleaning_active', self._on_active, latched)
+        self.paused = False
+        self.create_subscription(
+            String, '/coverage_planner/status', self._on_status, latched)
 
     def _on_active(self, msg):
-        if msg.data:
-            self.sweep_started = True
-        elif self.sweep_started:
-            self.sweep_complete = True
+        self.sweep_started = self.sweep_started or msg.data
+        self.sweep_complete = self.sweep_started and not msg.data
+
+    def _on_status(self, msg):
+        self.paused = json.loads(msg.data)['state'] == 'paused'
 
     def _on_cov(self, msg):
         self.coverage = float(msg.data)
@@ -214,12 +219,16 @@ class CoverageRunner(Node):
             # stop switch. The run ends when the sweep genuinely finishes (or
             # stalls), so the reported number is uncapped and informative —
             # 97% and 90.2% no longer read the same.
-            if self.sweep_complete:
-                reason = 'sweep_complete'
+            if self.paused:
+                self.last_gain_sim_t = self._sim_now()  # a pause is no plateau
+            elif self.sweep_complete:
                 # let the meter's last 1 Hz update land before scoring
                 t_grace = time.time()
                 while rclpy.ok() and time.time() - t_grace < 3.0:
                     rclpy.spin_once(self, timeout_sec=0.2)
+                if self.paused:         # its status came after cleaning_active
+                    continue
+                reason = 'sweep_complete'
                 # a late coverage update during the grace can cross the target;
                 # re-evaluate so eff_at_target isn't left null on a passing run
                 if not self.target_crossed and self.coverage >= self.cov_target:

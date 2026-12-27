@@ -27,7 +27,9 @@ Interfaces (as actually wired):
   subscribes  coverage_ratio    std_msgs/Float32   (EXTERNAL coverage estimate)
   subscribes  covered_grid      nav_msgs/OccupancyGrid  (EXTERNAL covered cells)
   action clnt navigate_to_pose  nav2_msgs/NavigateToPose (one goal per waypoint)
-  publishes   ~/cleaning_active std_msgs/Bool           (latched; False = done)
+  publishes   ~/cleaning_active std_msgs/Bool           (latched; False = paused or done)
+  publishes   ~/status          std_msgs/String         (latched JSON, see job_status)
+  services    ~/start ~/pause ~/resume ~/cancel         std_srvs/Trigger
 
 Coverage feedback is EXTERNAL by design and must be stated plainly: this node
 does not estimate its own coverage. In the sim harness the feedback comes from
@@ -40,6 +42,7 @@ planner under test consumes the same grid the grader scores with, so the
 sim pass certifies the sweep + the harness loop, not a standalone estimator.
 """
 
+import json
 import math
 from typing import List, Optional
 
@@ -64,7 +67,9 @@ from rclpy.qos import (
 
 from ros_gz_interfaces.msg import Contacts
 
-from std_msgs.msg import Bool, Float32
+from std_msgs.msg import Bool, Float32, String
+
+from std_srvs.srv import Trigger
 
 from tf2_ros import Buffer, TransformException, TransformListener
 
@@ -137,15 +142,23 @@ class CoveragePlanner(Node):
         self.total_free_cells = 0
         self.robot_xy = None            # latest robot pose (map frame), for seeding
         self.ext_ratio = 0.0            # coverage %, from the coverage_meter
+        self.ratio_seen = False         # somebody publishes it
         self.plan_started = False       # a goal is in flight or accepted
         self.goals_rejected = 0         # navigate_to_pose rejections in a row
         self.rejected_since = None      # first rejection of the current streak
         self.rejected_warned = None     # last warning about the streak
         self.finished = False
+        self.end = None                 # (state, reason_code) once finished
+        self.paused = False             # by ~/pause, until ~/resume
+        # False: wait for ~/start instead of cleaning as soon as Nav2 is up
+        self.declare_parameter('autostart', True)
+        self.start_wanted = self.get_parameter('autostart').value
+        self.status = None              # last ~/status published
         self.cached_poses = None        # boustrophedon plan, computed once
         self.last_attempt = None        # time of last goal send (for retry)
         self.retry_period = 5.0         # s between goal retries on rejection
         self.goal_handle = None
+        self.goal_seq = 0               # answers to any older goal are ignored
         self.wp_index = 0              # next waypoint to visit
         self.goal_deadline = None      # per-waypoint watchdog start
         self.declare_parameter('goal_timeout_sec', 30.0)
@@ -262,6 +275,12 @@ class CoveragePlanner(Node):
 
         self.active_pub = self.create_publisher(
             Bool, '~/cleaning_active', latched_qos())
+        self.status_pub = self.create_publisher(String, '~/status', latched_qos())
+        self.create_timer(0.2, self._publish_status)
+        self.create_service(Trigger, '~/start', self._on_start)
+        self.create_service(Trigger, '~/pause', self._on_pause)
+        self.create_service(Trigger, '~/resume', self._on_resume)
+        self.create_service(Trigger, '~/cancel', self._on_cancel)
         # the full boustrophedon plan, for RViz — add a Path display on
         # /coverage_planner/plan (fixed frame = map). Latched for early joiners,
         # AND republished on a slow timer: a single transient-local sample often
@@ -340,13 +359,12 @@ class CoveragePlanner(Node):
         self.total_free_cells = int(free.sum())
 
     def _on_ratio(self, msg: Float32) -> None:
-        if not getattr(self, 'ratio_seen', False):
-            self.ratio_seen = True
+        self.ratio_seen = True
         self.ext_ratio = float(msg.data)
 
     def _warn_if_no_feedback(self) -> None:
         """Warn once if the sweep started without external coverage feedback."""
-        if self.plan_started and not getattr(self, 'ratio_seen', False) \
+        if self.plan_started and not self.ratio_seen \
                 and not getattr(self, 'feedback_warned', False):
             self.feedback_warned = True
             self.get_logger().warn(
@@ -665,8 +683,7 @@ class CoveragePlanner(Node):
                 return False
         self.get_logger().info(
             f'coverage complete: {self.ext_ratio:.1%} covered')
-        self.finished = True
-        self.active_pub.publish(Bool(data=False))
+        self._finish('done', 'SWEEP_COMPLETE')
         return False
 
     def _send_goal_to(self, p) -> None:
@@ -678,8 +695,10 @@ class CoveragePlanner(Node):
         self.goal_deadline = self.get_clock().now()
         self._goal_best_dist = None     # reset no-progress tracking for this goal
         self._goal_progress_t = self.get_clock().now()
+        self.goal_seq += 1
+        seq = self.goal_seq
         self.nav_client.send_goal_async(goal).add_done_callback(
-            self._on_goal_response)
+            lambda fut: self._on_goal_response(fut, seq))
 
     def _send_next(self) -> None:
         if not self._advance_to_target():
@@ -742,8 +761,12 @@ class CoveragePlanner(Node):
             poses.append(p)
         return poses
 
-    def _on_goal_response(self, fut) -> None:
+    def _on_goal_response(self, fut, seq) -> None:
         handle = fut.result()
+        if seq != self.goal_seq:        # _halt() came first: do not drive there
+            if handle.accepted:
+                handle.cancel_goal_async()
+            return
         if not handle.accepted:
             self.awaiting = False       # Nav2 busy/not-ready -> retry same wp
             now = self.get_clock().now()
@@ -763,22 +786,17 @@ class CoveragePlanner(Node):
         self.goals_rejected = 0
         self.rejected_since = None
         self.rejected_warned = None
-        if getattr(self, 'cancel_on_accept', False):
-            # stop_at_target fired while this goal was in flight: kill it now
-            self.cancel_on_accept = False
-            handle.cancel_goal_async()
-            self.awaiting = False
-            return
         self.goal_handle = handle
-        handle.get_result_async().add_done_callback(self._on_result)
+        handle.get_result_async().add_done_callback(
+            lambda result: self._on_result(result, seq))
 
-    def _on_result(self, fut) -> None:
+    def _on_result(self, fut, seq) -> None:
+        if seq != self.goal_seq:        # cancelled by _halt(), not a failure
+            return
         status = fut.result().status    # 4=SUCCEEDED, 5=CANCELED, 6=ABORTED
         self.goal_handle = None
         self.awaiting = False
         self.goal_deadline = None
-        if self.finished:
-            return
         if status == 4:                 # reached the waypoint
             self.wp_index += 1
             self.wp_retries = 0
@@ -850,6 +868,79 @@ class CoveragePlanner(Node):
     def _elapsed(self, t) -> float:
         return (self.get_clock().now() - t).nanoseconds * 1e-9
 
+    # ---------------------------------------------------------- job control
+    def _on_start(self, _request, response):
+        """Start the job (only needed with autostart:=false)."""
+        response.success = not self.start_wanted and not self.finished
+        response.message = 'starting' if response.success else 'already started'
+        self.start_wanted = True
+        return self._answer(response)
+
+    def _on_pause(self, _request, response):
+        """Stop driving, but keep the place in the plan."""
+        response.success = not self.paused and not self.finished
+        response.message = 'paused' if response.success else 'nothing to pause'
+        if response.success:
+            self.paused = True
+            self._halt()
+            self.active_pub.publish(Bool(data=False))
+        return self._answer(response)
+
+    def _on_resume(self, _request, response):
+        """Go on with the waypoint the job was paused at, from wherever the robot is."""
+        response.success = self.paused and not self.finished
+        response.message = 'resumed' if response.success else 'not paused'
+        if response.success:
+            self.paused = False
+            self._drive_best_dist = None    # the pause was not a lack of progress
+            if self.plan_started:
+                self.next_send = self.get_clock().now()
+                self.active_pub.publish(Bool(data=True))
+        return self._answer(response)
+
+    def _on_cancel(self, _request, response):
+        """End the job where it is."""
+        response.success = not self.finished
+        response.message = 'cancelled' if response.success else 'already over'
+        if response.success:
+            self._finish('cancelled', 'CANCEL_REQUESTED')
+        return self._answer(response)
+
+    def _answer(self, response):
+        self.get_logger().info(f'job control: {response.message}')
+        self._publish_status()
+        return response
+
+    def _finish(self, state, reason_code) -> None:
+        """End the job for good."""
+        self._halt()
+        self.finished = True
+        self.end = (state, reason_code)
+        self.active_pub.publish(Bool(data=False))
+
+    def _halt(self) -> None:
+        """
+        Stop driving now, whatever the robot was doing.
+
+        An escape or a reactive pass drives on /cmd_vel with nothing downstream
+        to zero it, hence the explicit zero Twist.
+        """
+        self.cmd_pub.publish(Twist())
+        self._pass_cmd_live = False
+        self.escape_until = None
+        self.awaiting = False
+        self.goal_deadline = None
+        self.goal_seq += 1
+        if self.goal_handle is not None:
+            self.goal_handle.cancel_goal_async()
+            self.goal_handle = None
+
+    def _publish_status(self) -> None:
+        status = job_status(self)
+        if status != self.status:
+            self.status = status
+            self.status_pub.publish(String(data=json.dumps(status)))
+
     # -------------------------------------------------------------- ticking
     def _tick(self) -> None:
         if self.map_msg is None or self.total_free_cells == 0:
@@ -862,23 +953,9 @@ class CoveragePlanner(Node):
             self.get_logger().info(
                 f'coverage target {self.coverage_target:.0%} reached '
                 f'({ratio:.1%}); stopping (stop_at_target=true)')
-            self.finished = True
-            self.active_pub.publish(Bool(data=False))
-            # never leave motion running: the target can be crossed mid
-            # wedge-escape (open-loop reverse on /cmd_vel) — send an explicit
-            # zero Twist and clear the escape window, else the last command
-            # (-0.12 m/s) stands with nothing downstream to zero it.
-            self.cmd_pub.publish(Twist())
-            self._pass_cmd_live = False
-            self.escape_until = None
-            if self.goal_handle is not None:
-                self.goal_handle.cancel_goal_async()
-                self.goal_handle = None
-            elif self.awaiting:
-                # goal sent but not yet accepted: cancel it on acceptance
-                self.cancel_on_accept = True
+            self._finish('done', 'TARGET_REACHED')
             return
-        if self.finished:
+        if self.finished or self.paused or not self.start_wanted:
             return
 
         if not self.plan_started:
@@ -1110,6 +1187,32 @@ class CoveragePlanner(Node):
             tw.linear.x = v
         self.cmd_pub.publish(tw)
         self._pass_cmd_live = tw.linear.x != 0.0 or tw.angular.z != 0.0
+
+
+# ------------------------------------------------------------- job status
+def job_status(job) -> dict:
+    """
+    Return the job's status, with the fields SOFTWARE_INTERFACES.md asks for.
+
+    recoverable says whether ~/resume (or, before the start, waiting) can get
+    the job going again.
+    """
+    if job.finished:
+        state, reason = job.end
+    elif job.paused:
+        state, reason = 'paused', 'PAUSE_REQUESTED'
+    elif job.plan_started:
+        state, reason = ('cleaning', '') if job.escape_until is None else \
+            ('recovering', 'BUMPER_OR_WEDGE')
+    else:
+        state = 'waiting'
+        reason = ('WAITING_FOR_START' if not job.start_wanted
+                  else 'WAITING_FOR_MAP' if job.map_msg is None
+                  else 'WAITING_FOR_POSE' if job.robot_xy is None
+                  else 'WAITING_FOR_NAV2')
+    covered = f', {job.ext_ratio:.0%} covered' if job.ratio_seen else ''
+    return {'state': state, 'reason_code': reason, 'message': state + covered,
+            'recoverable': not job.finished, 'source': 'coverage_planner'}
 
 
 # ------------------------------------------------------------- parameters

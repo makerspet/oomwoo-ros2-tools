@@ -13,7 +13,13 @@
 # limitations under the License.
 """How the coverage regression runner classifies the end of a run."""
 
-from oomwoo_sim_support.coverage_regression_runner import classify_end
+import json
+
+from oomwoo_sim_support.coverage_regression_runner import classify_end, CoverageRunner
+
+import rclpy
+
+from std_msgs.msg import Bool, String
 
 
 def test_a_finished_sweep_is_a_valid_result():
@@ -49,3 +55,21 @@ def test_a_job_that_started_but_never_moved_is_not_a_coverage_result():
         'job_never_started', False)
     assert classify_end('max_time', True, True, False, moved=False) == (
         'sim_unstable', False)
+
+
+def test_a_pause_is_not_the_end_of_the_sweep():
+    rclpy.init()
+    runner = CoverageRunner()
+    try:
+        def says(active, state):
+            runner._on_active(Bool(data=active))
+            runner._on_status(String(data=json.dumps({'state': state})))
+            return runner.sweep_complete and not runner.paused
+        assert not says(False, 'waiting')
+        assert not says(True, 'cleaning')
+        assert not says(False, 'paused')
+        assert not says(True, 'cleaning')
+        assert says(False, 'done')
+    finally:
+        runner.destroy_node()
+        rclpy.shutdown()
