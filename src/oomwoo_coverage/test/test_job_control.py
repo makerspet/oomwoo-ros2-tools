@@ -225,5 +225,6 @@ def test_autostart_false_waits_for_start(bench):
     assert b.wait(lambda: b.status and b.status[-1]['reason_code'] == 'WAITING_FOR_START')
     time.sleep(0.5)
     assert b.nav2.goals == [] and b.active == []
+    assert not b.call('pause')                  # or start would not start it
     assert b.call('start') and not b.call('start')
     assert b.wait(lambda: b.nav2.running == 1 and b.state() == 'cleaning')

@@ -201,7 +201,7 @@ ros2 topic echo /coverage_planner/status                          # JSON, latche
 
 `state` in the status is `waiting`, `cleaning`, `recovering`, `paused`, `done` or
 `cancelled`. While a job is paused anything else may drive the robot, for example
-to the dock: after `resume` it goes back through Nav2 to the waypoint it was at.
+to the dock: after `resume` it goes back to the waypoint it was at.
 With the planner parameter `autostart:=false` the job waits for
 `/coverage_planner/start`.
 

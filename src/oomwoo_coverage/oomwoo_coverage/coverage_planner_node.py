@@ -878,7 +878,7 @@ class CoveragePlanner(Node):
 
     def _on_pause(self, _request, response):
         """Stop driving, but keep the place in the plan."""
-        response.success = not self.paused and not self.finished
+        response.success = self.start_wanted and not (self.paused or self.finished)
         response.message = 'paused' if response.success else 'nothing to pause'
         if response.success:
             self.paused = True
