@@ -12,7 +12,7 @@
 # What it guards against (regressions we actually hit):
 #   * the kaiaai_* -> oomwoo_* package renames silently reverting
 #   * the default robot model drifting off oomwoo_one
-#   * oomwoo_bringup losing its oomwoo_gazebo map default
+#   * oomwoo_bringup's navigation needing the sim package (oomwoo_gazebo) to load
 #   * headless Gazebo / the bumper contact sensors going silent
 #   * the coverage-cleaning stack failing to make progress
 # NB: no `set -u` -- ROS 2 setup.bash references unbound vars (AMENT_TRACE_SETUP_FILES).
@@ -45,11 +45,11 @@ echo "== 2. default robot model =="
 M=$(python3 -c "from kaiaai import config; print(config.get_var('robot.model'))" 2>/dev/null || true)
 [ "$M" = "oomwoo_one" ] && ok "robot.model = oomwoo_one" || no "robot.model = '${M:-?}' (expected oomwoo_one)"
 
-echo "== 3. oomwoo_bringup navigation resolves the oomwoo_gazebo map =="
-if timeout 45 ros2 launch oomwoo_bringup navigation.launch.py --show-args 2>&1 \
-     | grep -q "oomwoo_gazebo/share/oomwoo_gazebo/map"; then
-  ok "navigation.launch.py map default -> oomwoo_gazebo"
-else no "navigation.launch.py map default not oomwoo_gazebo"; fi
+echo "== 3. oomwoo_bringup navigation loads, with no default map from the sim =="
+ARGS=$(timeout 45 ros2 launch oomwoo_bringup navigation.launch.py --show-args 2>&1)
+if ! grep -q "'map'" <<<"$ARGS"; then no "navigation.launch.py does not load"
+elif grep -q oomwoo_gazebo <<<"$ARGS"; then no "navigation.launch.py defaults to an oomwoo_gazebo path"
+else ok "navigation.launch.py loads, no oomwoo_gazebo default"; fi
 
 echo "== 4. world.launch.py exposes the headless switch =="
 if timeout 30 ros2 launch oomwoo_gazebo world.launch.py --show-args 2>&1 | grep -q "'headless'"; then
