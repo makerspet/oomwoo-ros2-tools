@@ -106,9 +106,9 @@ unchanged in spirit:
   `map→base_link`; `bumper_left|right/contact`; `coverage_meter/ratio` (skip
   already-clean passes).
 - **Produces:** `cmd_vel` (rows + escape); `~/plan` Path (done, for RViz);
-  optionally `~/status` (current segment, mode: row/transit/escape) for
-  observability. Keep the topic/behaviour contract aligned with
-  `SOFTWARE_INTERFACES.md`.
+  `~/status` (done: the state of the job as JSON, `recovering` during an
+  escape; the segment and row/transit mode are not in it). Keep the
+  topic/behaviour contract aligned with `SOFTWARE_INTERFACES.md`.
 - **New params:** `v_cruise`, `k_heading`, `k_crosstrack`, `row_end_tol`,
   `rotate_speed`, `min_transit_len` (how long a hop must be to go via Nav2 vs.
   drive reactively). All tunable, all with sane defaults.
