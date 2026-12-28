@@ -24,7 +24,7 @@ scores the run against the cleaning-jobs acceptance metrics:
 Reaching the coverage target is the PASS GATE, not a stop condition: the sweep
 runs to completion so the coverage number is uncapped. The run ends when the
 planner reports the sweep done (cleaning_active latched False -> sweep_complete;
-False while ~/status says "paused" only means that the job waits for ~/resume),
+False after a ~/pause only means that the job waits for ~/resume),
 or coverage plateaus for PLATEAU_S of sim time, or MAX_SIM_TIME is hit; two
 wall-clock backstops (wall_timeout, clock_dead) also bound it in real time so a
 sim that never starts or freezes can't hang the run. Emits a machine-parseable
@@ -146,8 +146,7 @@ class CoverageRunner(Node):
         self.sweep_complete = self.sweep_started and not msg.data
 
     def _on_status(self, msg):
-        # 'stopping' turns into paused, done or cancelled once Nav2 has stopped
-        self.paused = json.loads(msg.data)['state'] in ('stopping', 'paused')
+        self.paused = json.loads(msg.data)['reason_code'] == 'PAUSE_REQUESTED'
 
     def _on_cov(self, msg):
         self.coverage = float(msg.data)

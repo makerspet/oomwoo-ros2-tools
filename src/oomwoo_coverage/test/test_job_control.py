@@ -39,10 +39,11 @@ from std_srvs.srv import Trigger
 
 
 class FakeNav2(Node):
-    """Accept every goal and drive for ever: a goal only ends when cancelled."""
+    """Drive for ever to every goal it accepts: a goal only ends when cancelled."""
 
     def __init__(self):
         super().__init__('fake_nav2')
+        self.refuse = False
         self.accept_delay = 0.0
         self.stop_delay = 0.0   # drives on for this long after a cancel
         self.closing = False
@@ -59,7 +60,7 @@ class FakeNav2(Node):
         at = request.pose.pose.position
         self.goals.append((at.x, at.y))
         time.sleep(self.accept_delay)
-        return GoalResponse.ACCEPT
+        return GoalResponse.REJECT if self.refuse else GoalResponse.ACCEPT
 
     def _drive(self, handle):
         self.running += 1
@@ -208,8 +209,14 @@ def test_paused_means_that_nav2_has_stopped(bench):
     assert b.call('pause') and b.wait(lambda: b.state() == 'stopping', 0.4)
     assert b.wait(lambda: b.state() == 'paused')
     assert b.nav2.cancelled == 2 and b.nav2.running == 0
-    # and a cancelled job is over only then
-    b.nav2.accept_delay = 0.0
+    # a goal that Nav2 has refused is not open
+    b.nav2.accept_delay, b.nav2.refuse = 0.0, True
+    assert b.call('resume') and b.wait(lambda: len(b.nav2.goals) > 3)
+    assert b.call('pause') and b.wait(lambda: b.state() == 'paused')
+    # and a cancelled job is over only then; an answer that never came (Nav2
+    # was restarted) does not count once a later goal is over
+    b.nav2.refuse = False
+    b.planner.goals_open.add(0)
     assert b.call('resume') and b.wait(lambda: b.nav2.running == 1)
     assert b.call('cancel') and b.wait(lambda: b.state() == 'stopping', 0.4)
     assert b.status[-1]['reason_code'] == 'CANCEL_REQUESTED'

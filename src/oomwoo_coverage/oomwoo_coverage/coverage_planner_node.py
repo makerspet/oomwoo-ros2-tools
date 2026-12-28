@@ -159,7 +159,7 @@ class CoveragePlanner(Node):
         self.retry_period = 5.0         # s between goal retries on rejection
         self.goal_handle = None
         self.goal_seq = 0               # answers to any older goal are ignored
-        self.goals_open = 0             # goals Nav2 may still be driving to
+        self.goals_open = set()         # those Nav2 may still be driving to
         self.wp_index = 0              # next waypoint to visit
         self.goal_deadline = None      # per-waypoint watchdog start
         self.declare_parameter('goal_timeout_sec', 30.0)
@@ -697,8 +697,8 @@ class CoveragePlanner(Node):
         self._goal_best_dist = None     # reset no-progress tracking for this goal
         self._goal_progress_t = self.get_clock().now()
         self.goal_seq += 1
-        self.goals_open += 1
         seq = self.goal_seq
+        self.goals_open.add(seq)
         self.nav_client.send_goal_async(goal).add_done_callback(
             lambda fut: self._on_goal_response(fut, seq))
 
@@ -769,7 +769,7 @@ class CoveragePlanner(Node):
             handle.get_result_async().add_done_callback(
                 lambda result: self._on_result(result, seq))
         else:
-            self.goals_open -= 1
+            self.goals_open.discard(seq)
         if seq != self.goal_seq:        # _halt() came first: do not drive there
             if handle.accepted:
                 handle.cancel_goal_async()
@@ -796,7 +796,9 @@ class CoveragePlanner(Node):
         self.goal_handle = handle
 
     def _on_result(self, fut, seq) -> None:
-        self.goals_open -= 1
+        # Nav2 drives to one goal at a time: the older ones are over as well,
+        # also those whose answer never came (Nav2 was restarted)
+        self.goals_open = {s for s in self.goals_open if s > seq}
         if seq != self.goal_seq:        # cancelled by _halt(), not a failure
             return
         status = fut.result().status    # 4=SUCCEEDED, 5=CANCELED, 6=ABORTED
@@ -878,14 +880,14 @@ class CoveragePlanner(Node):
     def _on_start(self, _request, response):
         """Start the job (only needed with autostart:=false)."""
         response.success = not self.start_wanted and not self.finished
-        response.message = 'starting' if response.success else 'already started'
+        response.message = 'starting' if response.success else 'nothing to start'
         self.start_wanted = True
         return self._answer(response)
 
     def _on_pause(self, _request, response):
         """Stop driving, but keep the place in the plan."""
         response.success = self.start_wanted and not (self.paused or self.finished)
-        response.message = 'paused' if response.success else 'nothing to pause'
+        response.message = 'pausing' if response.success else 'nothing to pause'
         if response.success:
             self.paused = True
             self._halt()
@@ -895,7 +897,7 @@ class CoveragePlanner(Node):
     def _on_resume(self, _request, response):
         """Go on with the waypoint the job was paused at, from wherever the robot is."""
         response.success = self.paused and not self.finished
-        response.message = 'resumed' if response.success else 'not paused'
+        response.message = 'resuming' if response.success else 'not paused'
         if response.success:
             self.paused = False
             self._drive_best_dist = None    # the pause was not a lack of progress
@@ -907,7 +909,7 @@ class CoveragePlanner(Node):
     def _on_cancel(self, _request, response):
         """End the job where it is."""
         response.success = not self.finished
-        response.message = 'cancelled' if response.success else 'already over'
+        response.message = 'cancelling' if response.success else 'already over'
         if response.success:
             self._finish('cancelled', 'CANCEL_REQUESTED')
         return self._answer(response)
@@ -1217,7 +1219,7 @@ def job_status(job) -> dict:
                   else 'WAITING_FOR_MAP' if job.map_msg is None
                   else 'WAITING_FOR_POSE' if job.robot_xy is None
                   else 'WAITING_FOR_NAV2')
-    if (job.finished or job.paused) and job.goals_open > 0:
+    if (job.finished or job.paused) and job.goals_open:
         state = 'stopping'
     covered = f', {job.ext_ratio:.0%} covered' if job.ratio_seen else ''
     return {'state': state, 'reason_code': reason, 'message': state + covered,
