@@ -146,7 +146,8 @@ class CoverageRunner(Node):
         self.sweep_complete = self.sweep_started and not msg.data
 
     def _on_status(self, msg):
-        self.paused = json.loads(msg.data)['state'] == 'paused'
+        # 'stopping' turns into paused, done or cancelled once Nav2 has stopped
+        self.paused = json.loads(msg.data)['state'] in ('stopping', 'paused')
 
     def _on_cov(self, msg):
         self.coverage = float(msg.data)

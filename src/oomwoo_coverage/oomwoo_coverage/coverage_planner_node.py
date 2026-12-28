@@ -159,6 +159,7 @@ class CoveragePlanner(Node):
         self.retry_period = 5.0         # s between goal retries on rejection
         self.goal_handle = None
         self.goal_seq = 0               # answers to any older goal are ignored
+        self.goals_open = 0             # goals Nav2 may still be driving to
         self.wp_index = 0              # next waypoint to visit
         self.goal_deadline = None      # per-waypoint watchdog start
         self.declare_parameter('goal_timeout_sec', 30.0)
@@ -696,6 +697,7 @@ class CoveragePlanner(Node):
         self._goal_best_dist = None     # reset no-progress tracking for this goal
         self._goal_progress_t = self.get_clock().now()
         self.goal_seq += 1
+        self.goals_open += 1
         seq = self.goal_seq
         self.nav_client.send_goal_async(goal).add_done_callback(
             lambda fut: self._on_goal_response(fut, seq))
@@ -763,6 +765,11 @@ class CoveragePlanner(Node):
 
     def _on_goal_response(self, fut, seq) -> None:
         handle = fut.result()
+        if handle.accepted:
+            handle.get_result_async().add_done_callback(
+                lambda result: self._on_result(result, seq))
+        else:
+            self.goals_open -= 1
         if seq != self.goal_seq:        # _halt() came first: do not drive there
             if handle.accepted:
                 handle.cancel_goal_async()
@@ -787,10 +794,9 @@ class CoveragePlanner(Node):
         self.rejected_since = None
         self.rejected_warned = None
         self.goal_handle = handle
-        handle.get_result_async().add_done_callback(
-            lambda result: self._on_result(result, seq))
 
     def _on_result(self, fut, seq) -> None:
+        self.goals_open -= 1
         if seq != self.goal_seq:        # cancelled by _halt(), not a failure
             return
         status = fut.result().status    # 4=SUCCEEDED, 5=CANCELED, 6=ABORTED
@@ -1195,7 +1201,8 @@ def job_status(job) -> dict:
     Return the job's status, with the fields SOFTWARE_INTERFACES.md asks for.
 
     recoverable says whether ~/resume (or, before the start, waiting) can get
-    the job going again.
+    the job going again. A job that was paused or ended is 'stopping' until
+    Nav2 has confirmed that its goal is over: only then may somebody else drive.
     """
     if job.finished:
         state, reason = job.end
@@ -1210,6 +1217,8 @@ def job_status(job) -> dict:
                   else 'WAITING_FOR_MAP' if job.map_msg is None
                   else 'WAITING_FOR_POSE' if job.robot_xy is None
                   else 'WAITING_FOR_NAV2')
+    if (job.finished or job.paused) and job.goals_open > 0:
+        state = 'stopping'
     covered = f', {job.ext_ratio:.0%} covered' if job.ratio_seen else ''
     return {'state': state, 'reason_code': reason, 'message': state + covered,
             'recoverable': not job.finished, 'source': 'coverage_planner'}

@@ -67,6 +67,7 @@ def test_a_pause_is_not_the_end_of_the_sweep():
             return runner.sweep_complete and not runner.paused
         assert not says(False, 'waiting')
         assert not says(True, 'cleaning')
+        assert not says(False, 'stopping')
         assert not says(False, 'paused')
         assert not says(True, 'cleaning')
         assert says(False, 'done')

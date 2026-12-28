@@ -199,9 +199,10 @@ ros2 service call /coverage_planner/cancel std_srvs/srv/Trigger   # end the job
 ros2 topic echo /coverage_planner/status                          # JSON, latched
 ```
 
-`state` in the status is `waiting`, `cleaning`, `recovering`, `paused`, `done` or
-`cancelled`. While a job is paused anything else may drive the robot, for example
-to the dock: after `resume` it goes back to the waypoint it was at.
+`state` in the status is `waiting`, `cleaning`, `recovering`, `stopping`, `paused`,
+`done` or `cancelled`. After a pause the job is `stopping` until Nav2 has confirmed
+that its goal is over. Once it is `paused` anything else may drive the robot, for
+example to the dock: after `resume` it goes back to the waypoint it was at.
 With the planner parameter `autostart:=false` the job waits for
 `/coverage_planner/start`.
 

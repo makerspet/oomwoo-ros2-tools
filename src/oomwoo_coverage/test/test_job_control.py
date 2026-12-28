@@ -44,6 +44,7 @@ class FakeNav2(Node):
     def __init__(self):
         super().__init__('fake_nav2')
         self.accept_delay = 0.0
+        self.stop_delay = 0.0   # drives on for this long after a cancel
         self.closing = False
         self.goals = []         # (x, y) in the order of arrival
         self.running = 0
@@ -64,6 +65,7 @@ class FakeNav2(Node):
         self.running += 1
         while rclpy.ok() and not (handle.is_cancel_requested or self.closing):
             time.sleep(0.01)
+        time.sleep(self.stop_delay)
         self.running -= 1
         self.cancelled += 1
         if self.closing:
@@ -190,6 +192,28 @@ def test_pause_before_nav2_has_answered(bench):
     assert b.wait(lambda: b.nav2.running == 1)
     time.sleep(0.3)
     assert b.nav2.running == 1 and b.planner.awaiting and b.planner.wp_index == 0
+
+
+def test_paused_means_that_nav2_has_stopped(bench):
+    b = bench()
+    assert b.wait(lambda: b.nav2.running == 1 and b.state() == 'cleaning')
+    b.nav2.stop_delay = 1.5
+    assert b.call('pause')
+    assert b.wait(lambda: b.state() == 'stopping', 0.4) and b.nav2.running == 1
+    assert b.status[-1]['reason_code'] == 'PAUSE_REQUESTED'
+    assert b.wait(lambda: b.state() == 'paused') and b.nav2.running == 0
+    # the same when Nav2 has not even accepted the goal yet
+    b.nav2.accept_delay = 0.5
+    assert b.call('resume') and b.wait(lambda: len(b.nav2.goals) == 2)
+    assert b.call('pause') and b.wait(lambda: b.state() == 'stopping', 0.4)
+    assert b.wait(lambda: b.state() == 'paused')
+    assert b.nav2.cancelled == 2 and b.nav2.running == 0
+    # and a cancelled job is over only then
+    b.nav2.accept_delay = 0.0
+    assert b.call('resume') and b.wait(lambda: b.nav2.running == 1)
+    assert b.call('cancel') and b.wait(lambda: b.state() == 'stopping', 0.4)
+    assert b.status[-1]['reason_code'] == 'CANCEL_REQUESTED'
+    assert b.wait(lambda: b.state() == 'cancelled') and b.nav2.running == 0
 
 
 def test_pause_stops_the_reactive_drive(bench):
