@@ -190,6 +190,22 @@ ros2 launch oomwoo_sim_support coverage_regression.launch.py gui:=true
 (Headless is the default; `gui:=true` needs a display, e.g. `docker run` with
 X11 forwarding as in the makerspet simulation tutorial.)
 
+### Pausing and resuming a coverage job
+
+```bash
+ros2 service call /coverage_planner/pause  std_srvs/srv/Trigger   # stop, keep the place in the plan
+ros2 service call /coverage_planner/resume std_srvs/srv/Trigger   # go on from there
+ros2 service call /coverage_planner/cancel std_srvs/srv/Trigger   # end the job
+ros2 topic echo /coverage_planner/status                          # JSON, latched
+```
+
+`state` in the status is `waiting`, `cleaning`, `recovering`, `stopping`, `paused`,
+`done` or `cancelled`. After a pause the job is `stopping` until Nav2 has confirmed
+that its goal is over. Once it is `paused` anything else may drive the robot, for
+example to the dock: after `resume` it goes back to the waypoint it was at.
+With the planner parameter `autostart:=false` the job waits for
+`/coverage_planner/start`.
+
 ### Other vacuum models
 
 The launches follow the kaiaai convention: `kaia config robot.model <package>`
